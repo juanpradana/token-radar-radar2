@@ -1,0 +1,22 @@
+{
+  "name": "token-radar-01-kit",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "directories": {
+    "lib": "lib"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "build": "MAKEFUN_OUTPUT_DIR=out node main.ts --input input/snapshot.json",
+    "screenshots": "node screenshot.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "playwright": "^1.65.1",
+    "sharp": "^0.35.6"
+  },
+  "type": "module"
+}

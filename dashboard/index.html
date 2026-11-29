@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Radar — pre-token protocols ranked by launch value</title>
+<meta name="description" content="A sealed-snapshot radar: every pre-token DeFi protocol ranked by the value it would plausibly launch at, with the model's own calibration and a farm plan per protocol.">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the board</a>
+<header class="top">
+  <div class="brand">
+    <span class="mark" aria-hidden="true"></span>
+    <div>
+      <h1>Token Radar</h1>
+      <p class="sub" id="subtitle">pre-token protocols, ranked by implied launch value</p>
+    </div>
+  </div>
+  <dl class="stats" id="stats"></dl>
+</header>
+
+<nav class="tabs" role="tablist" aria-label="Views">
+  <button role="tab" id="tab-board" aria-controls="panel-board" aria-selected="true" data-view="board">Board</button>
+  <button role="tab" id="tab-cal" aria-controls="panel-cal" aria-selected="false" data-view="calibration">Calibration</button>
+  <button role="tab" id="tab-method" aria-controls="panel-method" aria-selected="false" data-view="method">Method</button>
+</nav>
+
+<main id="main" tabindex="-1">
+  <section id="panel-board" role="tabpanel" aria-labelledby="tab-board">
+    <form class="filters" id="filters" role="search" onsubmit="return false">
+      <label class="field grow">
+        <span>Search</span>
+        <input id="q" type="search" placeholder="name, slug, category or chain" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>Category</span>
+        <select id="category"></select>
+      </label>
+      <label class="field">
+        <span>Chain</span>
+        <select id="chain"></select>
+      </label>
+      <label class="field">
+        <span>Min TVL</span>
+        <select id="minTvl">
+          <option value="0">any</option>
+          <option value="1000000">$1M</option>
+          <option value="10000000">$10M</option>
+          <option value="100000000">$100M</option>
+          <option value="1000000000">$1B</option>
+        </select>
+      </label>
+      <label class="check">
+        <input id="watchOnly" type="checkbox">
+        <span>Watchlist only</span>
+      </label>
+      <button type="button" class="ghost" id="reset">Reset</button>
+    </form>
+
+    <p class="count" id="count" aria-live="polite"></p>
+
+    <div class="tablewrap">
+      <table id="table">
+        <thead>
+          <tr>
+            <th scope="col" class="num" data-sort="rank">#</th>
+            <th scope="col" data-sort="name">Protocol</th>
+            <th scope="col" data-sort="category">Category</th>
+            <th scope="col" class="num" data-sort="tvl_usd">TVL</th>
+            <th scope="col" class="num" data-sort="implied_value_usd">Implied value</th>
+            <th scope="col" class="num" data-sort="change_7d">7d</th>
+            <th scope="col" class="num" data-sort="age_days">Age</th>
+            <th scope="col" class="num" data-sort="band_base">Multiple</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p class="empty" id="empty" hidden>No protocol matches those filters. Widen the search or reset.</p>
+    </div>
+  </section>
+
+  <section id="panel-cal" role="tabpanel" aria-labelledby="tab-cal" hidden>
+    <div class="cal-grid">
+      <figure class="chart-card">
+        <figcaption>
+          <strong>Every live-token peer in the snapshot</strong>
+          <span id="chart-caption">market cap over TVL, against TVL</span>
+        </figcaption>
+        <div id="chart" class="chart"></div>
+        <p class="legend">
+          <span class="dot live"></span> live-token peer
+          <span class="dot fit"></span> robust log-log fit
+        </p>
+      </figure>
+      <div class="cal-side">
+        <h2>The fitted multiple</h2>
+        <p class="formula" id="curve-formula"></p>
+        <p class="note" id="curve-note"></p>
+        <h2>Size bands</h2>
+        <table class="mini" id="bands"></table>
+      </div>
+    </div>
+    <h2>Category factors</h2>
+    <p class="note">Each category's median residual against the size curve, shrunk toward 1.0 in proportion to its sample size. A category the snapshot has no live peer for stays at 1.00.</p>
+    <table class="mini wide" id="cats"></table>
+  </section>
+
+  <section id="panel-method" role="tabpanel" aria-labelledby="tab-method" hidden>
+    <div class="method">
+      <article>
+        <h2>The model</h2>
+        <p class="formula big">implied value = TVL × <span class="hl">M(TVL)</span> × C(category) × G(7d) × A(age)</p>
+        <ul class="plain">
+          <li><strong>M(TVL)</strong> — the multiple a live-token peer of the same size trades at today, from a robust (Theil–Sen) log-log fit over every live-token protocol in the snapshot. It falls as TVL rises, because larger books launch at a smaller fraction of their deposits.</li>
+          <li><strong>C(category)</strong> — the category's median residual against that curve, shrunk toward 1.0 so a category with two peers cannot swing the board. Clamped to 0.6–1.8.</li>
+          <li><strong>G(7d)</strong> — a momentum tilt: 1 + 0.30 × the 7-day TVL change clamped to −40%…+120%.</li>
+          <li><strong>A(age)</strong> — a maturity tilt: 0.80 at launch, 1.00 after four years of survival.</li>
+        </ul>
+        <p class="note">Every number on this page is computed from the sealed snapshot at build time and carried in <code>data.js</code>. The page needs no network.</p>
+      </article>
+      <article>
+        <h2>What is ranked, and what is not</h2>
+        <ul class="plain">
+          <li><strong>Ranked:</strong> every protocol the snapshot's watchlist names, plus every pre-token protocol below the floor — <span id="m-early"></span> early protocols — so the board is <span id="m-board"></span> rows deep, not thirty.</li>
+          <li><strong>Not ranked:</strong> protocols that already have a token (their market value is a fact, not a forecast; they appear as peers in the calibration), CEX listings, and versioned pool names (<code>V2</code>, <code>v3</code>, <code>2.0</code>).</li>
+          <li><strong>Set aside with a reason:</strong> wrapped and staked products, exchange-issued products, and pre-token protocols above the floor the watchlist does not name.</li>
+          <li><strong>Never promised:</strong> an implied value is not a token, an airdrop or a claim. The farm plan says so in its last step.</li>
+        </ul>
+      </article>
+      <article>
+        <h2>Set aside</h2>
+        <p class="note">Pre-token protocols the board does not rank, with the reason each was set aside. The largest sit above the floor and outside the watchlist.</p>
+        <div class="tablewrap short"><table class="mini wide" id="excluded"></table></div>
+      </article>
+    </div>
+  </section>
+</main>
+
+<aside id="detail" class="detail" hidden aria-live="polite"></aside>
+
+<footer class="foot">
+  <p id="provenance"></p>
+  <p>Ranking, calibration and farm plans are generated from the sealed snapshot; the page runs from disk with no network, no framework and no tracker.</p>
+</footer>
+
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

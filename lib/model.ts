@@ -124,6 +124,11 @@ export interface RadarRow {
   band_n: number;
   category_factor: number;
   category_n: number;
+  odds: number;
+  expected_value: number;
+  net_per_hour: number;
+  payback_days: number;
+  roi: number;
   farm_steps: string[];
 }
 
@@ -190,6 +195,26 @@ export interface RadarData {
     };
   };
   peers?: { tvl: number; ratio: number }[];
+  validation?: {
+    n: number;
+    train: number;
+    test: number;
+    slope: number;
+    intercept: number;
+    mae: number;
+    baseline_mae: number;
+    placebo_mae: number;
+    rsd_log: number;
+  };
+  universe: {
+    total: number;
+    lanes: { key: string; name: string; count: number; note: string }[];
+    lane_sum: number;
+    accounted: boolean;
+    set_aside: number;
+    above_floor: { slug: string; name: string; category: string | null; tvl_usd: number; listed_at: string | null }[];
+    house_rule: { slug: string; name: string; category: string | null; tvl_usd: number; reason: string }[];
+  };
   excluded: ExcludedRow[];
 }
 
@@ -297,6 +322,8 @@ function calibrate(snapshot: Snapshot, model: ModelConstants): {
   bands: BandCal[];
   cats: CatCal[];
   curve: { slope: number; intercept: number; peers: number; rsd_log: number };
+  peers: Array<{tvl: number; ratio: number}>;
+  validation: ReturnType<typeof validate>;
 } {
   const live = snapshot.protocols.filter(p => !isPreToken(p) && p.tvl_usd >= 1e5 && p.mcap_usd !== null && p.mcap_usd > 0 && p.gecko_id !== null);
   const xs = live.map(p => Math.log(p.tvl_usd));
@@ -349,48 +376,13 @@ function calibrate(snapshot: Snapshot, model: ModelConstants): {
   cats.sort((a,b) => b.n - a.n);
   
   const peers = live.map(p => ({ tvl: p.tvl_usd, ratio: Math.round((p.mcap_usd! / p.tvl_usd) * 1000) / 1000 }));
-  return { bands, cats, curve: { slope, intercept, peers: live.length, rsd_log: rsd }, peers };
+  const validation = validate({ slope, intercept }, peers);
+  return { bands, cats, curve: { slope, intercept, peers: live.length, rsd_log: rsd }, peers, validation };
 }
 
 /** Fitted multiple for a TVL value. */
 function fitRatio(tvl: number, curve: { slope: number; intercept: number }, floor: number, ceil: number): number {
   return clamp(Math.exp(curve.intercept + curve.slope * Math.log(tvl)), floor, ceil);
-}
-
-/** Compute implied value and breakdown for one protocol. */
-function scoreProtocol(p: SnapshotProtocol, asOf: string, bands: BandCal[], cats: Map<string, CatCal>, curve: { slope: number; intercept: number }, model: ModelConstants) {
-  const age = ageDays(asOf, p.listed_at);
-  const baseMultiple = fitRatio(p.tvl_usd, curve, model.band_base_floor, model.band_base_ceil);
-  const base = p.tvl_usd * baseMultiple;
-  
-  const rawGrowth = finite(p.change_7d, 0);
-  const growthPct = clamp(rawGrowth, model.growth_floor, model.growth_cap);
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  
-  const catCal = cats.get(p.category || 'None');
-  const catFactor = catCal ? catCal.factor : 1.0;
-  
-  const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-  
-  const implied = Math.max(1, Math.round(base * catFactor * growthMult * maturityMult));
-  
-  const bandIdx = bands.findIndex(b => b.lo <= p.tvl_usd && p.tvl_usd < b.hi);
-  const bandInfo = bandIdx >= 0 ? bands[bandIdx] : null;
-  
-  return {
-    implied,
-    baseMultiple,
-    growthPct,
-    growthMult,
-    maturityMult,
-    age,
-    bandBase: bandInfo ? bandInfo.ratio : baseMultiple,
-    bandN: bandInfo ? bandInfo.n : 0,
-    bandLabel: bandInfo ? `${bandInfo.lo===0?'<':''}${(bandInfo.lo/1e6).toFixed(bandInfo.lo>=1e6?1:0)}M-${bandInfo.hi===Infinity?'∞':(bandInfo.hi/1e6).toFixed(1)}M` : '?',
-    catFactor,
-    catN: catCal ? catCal.n : 0,
-  };
 }
 
 /** Build a concrete farm plan for a protocol: the action, its cost and its time in one line. */
@@ -482,6 +474,151 @@ function farmPlan(p: SnapshotProtocol, implied: number, model: ModelConstants): 
   });
   
   return steps.slice(0, 12).map(st => `${st.text} (cost: ${st.cost}; time: ${st.time})`);
+  }
+
+/** Empirical token-launch odds from the snapshot: P(token exists | features). */
+function oddsOf(p: SnapshotProtocol, asOf: string, snapshot: Snapshot): number {
+  const age = ageDays(asOf, p.listed_at);
+  if (age === null) return 0.1;
+  const tvlM = p.tvl_usd / 1e6;
+  let ageBin = age < 30 ? 0 : age < 90 ? 1 : age < 180 ? 2 : age < 360 ? 3 : 4;
+  let tvlBin = tvlM < 1 ? 0 : tvlM < 10 ? 1 : tvlM < 100 ? 2 : tvlM < 1000 ? 3 : 4;
+  let live = 0, pre = 0;
+  for (const q of snapshot.protocols) {
+    const qAge = ageDays(asOf, q.listed_at);
+    if (qAge === null) continue;
+    let qAgeBin = qAge < 30 ? 0 : qAge < 90 ? 1 : qAge < 180 ? 2 : qAge < 360 ? 3 : 4;
+    const qTvlM = q.tvl_usd / 1e6;
+    let qTvlBin = qTvlM < 1 ? 0 : qTvlM < 10 ? 1 : qTvlM < 100 ? 2 : qTvlM < 1000 ? 3 : 4;
+    if (qAgeBin === ageBin && qTvlBin === tvlBin) {
+      if (!isPreToken(q)) live++; else pre++;
+    }
+  }
+  const total = live + pre;
+  if (total < 5) {
+    let gl = 0, gp = 0;
+    for (const q of snapshot.protocols) {
+      const qAge = ageDays(asOf, q.listed_at);
+      if (qAge === null) continue;
+      if (qAge >= 360) { if (!isPreToken(q)) gl++; else gp++; }
+    }
+    const gt = gl + gp;
+    return gt > 0 ? gl / gt : 0.15;
+  }
+  return Math.max(0.01, Math.min(0.95, live / total));
+}
+
+/** Held-out validation on live peers: 80/20 split, baseline, placebo. */
+function validate(curve: { slope: number; intercept: number }, peers: Array<{tvl: number; ratio: number}>) {
+  const n = peers.length;
+  if (n < 10) return null;
+  const idx = Array.from({length: n}, (_, i) => i);
+  for (let i = n - 1; i > 0; i--) {
+    const j = Math.floor(((i * 1664525 + 1013904223) % 4294967296) / 4294967296 * (i + 1));
+    [idx[i], idx[j]] = [idx[j], idx[i]];
+  }
+  const split = Math.floor(0.8 * n);
+  const train = idx.slice(0, split), test = idx.slice(split);
+  const trX = train.map(i => Math.log(peers[i].tvl));
+  const trY = train.map(i => Math.log(peers[i].ratio));
+  const tr = theilSen(trX, trY);
+  let mae = 0, mdap = 0;
+  for (const i of test) {
+    const pred = Math.exp(tr.intercept + tr.slope * Math.log(peers[i].tvl));
+    const err = Math.abs(pred - peers[i].ratio) / peers[i].ratio;
+    mae += err;
+    mdap = Math.max(mdap, err);
+  }
+  mae /= test.length;
+  const med = statisticsMedian(test.map(i => peers[i].ratio));
+  let baseMae = 0;
+  for (const i of test) baseMae += Math.abs(med - peers[i].ratio) / peers[i].ratio;
+  baseMae /= test.length;
+  const shY = [...trY].sort(() => Math.random() - 0.5);
+  const pl = theilSen(trX, shY);
+  let plMae = 0;
+  for (const i of test) {
+    const pred = Math.exp(pl.intercept + pl.slope * Math.log(peers[i].tvl));
+    plMae += Math.abs(pred - peers[i].ratio) / peers[i].ratio;
+  }
+  plMae /= test.length;
+  return {
+    n,
+    train: train.length,
+    test: test.length,
+    slope: tr.slope,
+    intercept: tr.intercept,
+    mae: Math.round(mae * 10000) / 10000,
+    baseline_mae: Math.round(baseMae * 10000) / 10000,
+    placebo_mae: Math.round(plMae * 10000) / 10000,
+    rsd_log: rsdLog(trX, trY, tr.slope, tr.intercept),
+  };
+}
+
+/** Farm verdict: expected $/hour, payback, ROI. */
+function farmVerdict(p: SnapshotProtocol, implied: number, odds: number, model: ModelConstants): { ev: number; hours: number; cost: number; net_per_hour: number; payback_days: number; roi: number } {
+  const tvlM = p.tvl_usd / 1e6;
+  const airdropPct = 0.02;
+  const ev = implied * airdropPct * odds;
+  const tranches = Math.max(3, Math.min(8, Math.floor(3 + tvlM / 100)));
+  const size = Math.max(50, Math.round(5000 / tranches / 50) * 50);
+  const capital = tranches * size;
+  const primaryChain = p.chains[0] || 'Ethereum';
+  const isEVM = ['Ethereum','Base','Arbitrum','Optimism','Binance','Polygon','Avalanche','Linea','Scroll','Mantle','Blast','Zora','Unichain','Berachain','Monad','Hyperliquid L1','Plasma'].includes(primaryChain);
+  const gasPerTx = primaryChain === 'Ethereum' ? 3 : isEVM ? 0.05 : 0.001;
+  const txPerWeek = 3;
+  const weeks = 8;
+  const cost = capital * 0.001 + txPerWeek * weeks * gasPerTx;
+  const hours = txPerWeek * weeks * 0.25;
+  const net = ev - cost;
+  const netPerHour = hours > 0 ? net / hours : 0;
+  const paybackDays = netPerHour > 0 ? cost / (netPerHour * 24) : 999;
+  const roi = cost > 0 ? net / cost : 0;
+  return { ev: Math.round(ev), hours: Math.round(hours), cost: Math.round(cost), net_per_hour: Math.round(netPerHour * 100) / 100, payback_days: Math.round(paybackDays), roi: Math.round(roi * 10000) / 10000 };
+}
+
+/** Compute implied value and breakdown for one protocol. */
+function scoreProtocol(p: SnapshotProtocol, asOf: string, bands: BandCal[], cats: Map<string, CatCal>, curve: { slope: number; intercept: number }, model: ModelConstants, snapshot: Snapshot) {
+  const age = ageDays(asOf, p.listed_at);
+  const baseMultiple = fitRatio(p.tvl_usd, curve, model.band_base_floor, model.band_base_ceil);
+  const base = p.tvl_usd * baseMultiple;
+
+  const rawGrowth = finite(p.change_7d, 0);
+  const growthPct = clamp(rawGrowth, model.growth_floor, model.growth_cap);
+  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
+
+  const catCal = cats.get(p.category || 'None');
+  const catFactor = catCal ? catCal.factor : 1.0;
+
+  const ageForModel = age ?? model.unknown_age_days;
+  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+
+  const implied = Math.max(1, Math.round(base * catFactor * growthMult * maturityMult));
+
+  const bandIdx = bands.findIndex(b => b.lo <= p.tvl_usd && p.tvl_usd < b.hi);
+  const bandInfo = bandIdx >= 0 ? bands[bandIdx] : null;
+
+  const odds = oddsOf(p, asOf, snapshot);
+  const fv = farmVerdict(p, implied, odds, model);
+
+  return {
+    implied,
+    baseMultiple,
+    growthPct,
+    growthMult,
+    maturityMult,
+    age,
+    bandBase: bandInfo ? bandInfo.ratio : baseMultiple,
+    bandN: bandInfo ? bandInfo.n : 0,
+    bandLabel: bandInfo ? `${bandInfo.lo===0?'<':''}${(bandInfo.lo/1e6).toFixed(bandInfo.lo>=1e6?1:0)}M-${bandInfo.hi===Infinity?'∞':(bandInfo.hi/1e6).toFixed(1)}M` : '?',
+    catFactor,
+    catN: catCal ? catCal.n : 0,
+    odds: Math.round(odds * 10000) / 10000,
+    expected_value: fv.ev,
+    net_per_hour: fv.net_per_hour,
+    payback_days: fv.payback_days,
+    roi: fv.roi,
+  };
 }
 
 /** Parse the sealed snapshot JSON (exactly the ten fields per protocol). */
@@ -510,7 +647,7 @@ export function parseSnapshot(text: string): Snapshot {
 
 /** Build the ranked board and the dashboard dataset. */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const { bands, cats: catList, curve, peers } = calibrate(snapshot, MODEL);
+  const { bands, cats: catList, curve, peers, validation } = calibrate(snapshot, MODEL);
   const catMap = new Map(catList.map(c => [c.name, c]));
   
   // Rankable pre-token protocols
@@ -526,7 +663,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   // Score all board candidates
   const candidates = [...watchlistRows, ...early];
   const scored = candidates.map(p => {
-    const s = scoreProtocol(p, snapshot.as_of, bands, catMap, curve, MODEL);
+    const s = scoreProtocol(p, snapshot.as_of, bands, catMap, curve, MODEL, snapshot);
     const steps = farmPlan(p, s.implied, MODEL);
     return {
       p, s, steps
@@ -603,6 +740,31 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       tvl_usd: p.tvl_usd,
       reason: exclusionReason(p),
     }));
+
+  // Full universe: every one of the 758 protocols lands in exactly one lane.
+  const liveWithToken = snapshot.protocols.filter(p => !isPreToken(p));
+  const aboveFloor = rankable
+    .filter(p => !watchlistSet.has(p.slug) && p.tvl_usd >= snapshot.floor_usd)
+    .sort((a,b) => b.tvl_usd - a.tvl_usd);
+  const houseRule = snapshot.protocols.filter(p => isPreToken(p) && !isRankable(p));
+  const lanes = [
+    { key: 'ranked', name: 'Ranked board', count: board.length, note: 'pre-token, below the $50M house threshold or on the watchlist: ranked by implied launch value' },
+    { key: 'above_floor', name: 'Pre-token above the threshold', count: aboveFloor.length, note: 'pre-token and already large enough to clear the $50M bar: shown with their status, not ranked' },
+    { key: 'live', name: 'Live token', count: liveWithToken.length, note: 'already trades, so the market prices it: mcap over TVL is measured, not modelled' },
+    { key: 'house_rule', name: 'House-rule excluded', count: houseRule.length, note: 'CEX listings and versioned copies (V2/V3 of an earlier protocol), per the kit rules' },
+  ];
+  const laneSum = lanes.reduce((a, l) => a + l.count, 0);
+  const universe = {
+    total: snapshot.protocols.length,
+    lanes,
+    lane_sum: laneSum,
+    accounted: laneSum === snapshot.protocols.length,
+    set_aside: aboveFloor.length + houseRule.length,
+    above_floor: aboveFloor.map(p => ({ slug: p.slug, name: p.name, category: p.category, tvl_usd: p.tvl_usd, listed_at: p.listed_at })),
+    house_rule: houseRule.map(p => ({ slug: p.slug, name: p.name, category: p.category, tvl_usd: p.tvl_usd, reason: p.category === 'CEX' ? 'CEX listing' : 'versioned copy' })),
+  };
+
+  const scoredMap = new Map(scored.map(it => [it.p.slug, it.s]));
   
   const radar: RadarData = {
     as_of: snapshot.as_of,
@@ -615,28 +777,36 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     board_size: board.length,
     early_size: early.length,
     live_size: live.length,
-    rows: board.map(r => ({
-          rank: r.rank,
-          slug: r.slug,
-          name: r.name,
-          category: r.category,
-          chains: r.chains,
-          tvl_usd: r.tvl_usd,
-          change_7d: r.change_7d,
-          mcap_usd: r.mcap_usd,
-          listed_at: r.listed_at,
-          age_days: r.age_days,
-          implied_value_usd: r.implied_value_usd,
-          base_multiple: r.model.base_multiple,
-          growth_multiplier: r.model.growth_multiplier,
-          maturity_multiplier: r.model.maturity_multiplier,
-          band: r.model.band,
-          band_base: r.model.band_base,
-          band_n: r.model.band_n,
-          category_factor: r.model.category_factor,
-          category_n: r.model.category_n,
-          farm_steps: r.farm_steps,
-        })),
+    rows: board.map(r => {
+      const s = scoredMap.get(r.slug)!;
+      return {
+        rank: r.rank,
+        slug: r.slug,
+        name: r.name,
+        category: r.category,
+        chains: r.chains,
+        tvl_usd: r.tvl_usd,
+        change_7d: r.change_7d,
+        mcap_usd: r.mcap_usd,
+        listed_at: r.listed_at,
+        age_days: r.age_days,
+        implied_value_usd: r.implied_value_usd,
+        base_multiple: r.model.base_multiple,
+        growth_multiplier: r.model.growth_multiplier,
+        maturity_multiplier: r.model.maturity_multiplier,
+        band: r.model.band,
+        band_base: r.model.band_base,
+        band_n: r.model.band_n,
+        category_factor: r.model.category_factor,
+        category_n: r.model.category_n,
+        odds: s ? s.odds : 0.1,
+        expected_value: s ? s.expected_value : 0,
+        net_per_hour: s ? s.net_per_hour : 0,
+        payback_days: s ? s.payback_days : 999,
+        roi: s ? s.roi : 0,
+        farm_steps: r.farm_steps,
+      };
+    }),
     live,
     calibration: {
       bands,
@@ -644,6 +814,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       curve,
     },
     peers,
+    validation: validation || undefined,
+    universe,
     excluded,
   };
   
@@ -670,7 +842,61 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
   return null;
 }
 
-/** A compact data.js: the dashboard's whole dataset as one script. */
+/** A compact rows.js: the dashboard's data as columnar tab-separated rows. */
+export function rowsScript(radar: RadarData): string {
+  const cats = radar.calibration.categories;
+  const catIdx = new Map(cats.map((c, i) => [c.name, i]));
+  const bandData = radar.calibration.bands.map(b => [b.lo, b.hi, b.n, Math.round(b.ratio * 10000) / 10000]);
+  const catData = cats.map(c => [c.name, c.n, Math.round(c.factor * 10000) / 10000]);
+  const curve = radar.calibration.curve;
+  const peers = (radar.peers || []).map(p => [Math.round(p.tvl / 1e6), p.ratio]);
+  const MODEL = radar.model;
+  const M = {
+    growth_weight: MODEL.growth_weight,
+    growth_floor: MODEL.growth_floor,
+    growth_cap: MODEL.growth_cap,
+    maturity_floor: MODEL.maturity_floor,
+    maturity_range: MODEL.maturity_range,
+    maturity_days: MODEL.maturity_days,
+    unknown_age_days: MODEL.unknown_age_days,
+    band_base_floor: MODEL.band_base_floor,
+    band_base_ceil: MODEL.band_base_ceil,
+    cat_factor_floor: MODEL.cat_factor_floor,
+    cat_factor_ceil: MODEL.cat_factor_ceil,
+  };
+  const lines = radar.rows.map(r => {
+    const cat = r.category || 'None';
+    const chains = (r.chains || []).slice(0, 3).join(',');
+    const chg = r.change_7d === null ? '' : r.change_7d.toFixed(2);
+    const age = r.age_days === null ? '' : r.age_days;
+    const odds = r.odds === undefined ? '' : r.odds.toFixed(4);
+    const ev = r.expected_value === undefined ? '' : Math.round(r.expected_value).toString();
+    const nph = r.net_per_hour === undefined ? '' : Math.round(r.net_per_hour).toString();
+    const pb = r.payback_days === undefined ? '' : r.payback_days.toFixed(1);
+    const roi = r.roi === undefined ? '' : r.roi.toFixed(1);
+    return [r.rank, r.slug, r.name, catIdx.get(cat) ?? -1, chains, r.tvl_usd, chg, age, r.implied_value_usd, odds, ev, nph, pb, roi].join('\t');
+  });
+  const rowsBlock = lines.join('\n');
+  const payload = {
+    s: 'makefun/radar-rows/3',
+    a: radar.as_of,
+    r: radar.source,
+    f: radar.floor_usd,
+    v: radar.model_version,
+    c: { s: curve.slope, i: curve.intercept, p: curve.peers, r: Math.round(curve.rsd_log * 10000) / 10000 },
+    m: M,
+    b: bandData,
+    k: catData,
+    w: radar.watchlist,
+    p: peers,
+    d: rowsBlock,
+    u: radar.universe,
+    vd: radar.validation,
+  };
+  return 'window.RADAR=' + JSON.stringify(payload) + '\n';
+}
+
+/** Legacy data.js for compatibility (full radar object). */
 export function dataScript(radar: RadarData): string {
   return `window.RADAR=${JSON.stringify(radar)}\n`;
 }

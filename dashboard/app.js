@@ -82,6 +82,11 @@
       change_7d: f[6] === '' ? null : +f[6],
       age_days: f[7] === '' ? null : +f[7],
       implied_value_usd: +f[8],
+      odds: f[9] === '' || f[9] === undefined ? undefined : +f[9],
+      expected_value: f[10] === '' || f[10] === undefined ? undefined : +f[10],
+      net_per_hour: f[11] === '' || f[11] === undefined ? undefined : +f[11],
+      payback_days: f[12] === '' || f[12] === undefined ? undefined : +f[12],
+      roi: f[13] === '' || f[13] === undefined ? undefined : +f[13],
       watch: !!WATCH[f[1]],
       farm_steps: null
     };
@@ -169,7 +174,9 @@
     out.sort(function (a, b) {
       var x = a[col], y = b[col];
       if (typeof x === 'string') return dir * x.localeCompare(y);
-      return dir * ((x === null ? -Infinity : x) - (y === null ? -Infinity : y));
+      var xv = (x === null || x === undefined) ? -Infinity : x;
+      var yv = (y === null || y === undefined) ? -Infinity : y;
+      return dir * (xv - yv);
     });
     return out;
   }
@@ -187,6 +194,8 @@
     { key: 'category_factor', label: 'Cat x', cls: 'num' },
     { key: 'growth_multiplier', label: 'Growth x', cls: 'num' },
     { key: 'maturity_multiplier', label: 'Maturity x', cls: 'num' },
+    { key: 'odds', label: 'Token odds', cls: 'num' },
+    { key: 'net_per_hour', label: 'Net $/hr', cls: 'num' },
     { key: 'implied_value_usd', label: 'Implied launch value', cls: 'num strong' }
   ];
 
@@ -205,6 +214,8 @@
       case 'category_factor': return el('td', { class: 'num dim' }, fmtMult(r.category_factor));
       case 'growth_multiplier': return el('td', { class: 'num dim' }, fmtMult(r.growth_multiplier));
       case 'maturity_multiplier': return el('td', { class: 'num dim' }, fmtMult(r.maturity_multiplier));
+      case 'odds': return el('td', { class: 'num', title: 'Empirical token-launch odds for this age/TVL bin, counted off the snapshot' }, r.odds === undefined ? '—' : (r.odds * 100).toFixed(0) + '%');
+      case 'net_per_hour': return el('td', { class: 'num', title: 'Expected reward net of gas, per hour of farming' }, r.net_per_hour === undefined ? '—' : fmtUsd(r.net_per_hour));
       default: return el('td', { class: 'num strong' }, fmtUsd(r.implied_value_usd));
     }
   }
@@ -319,7 +330,12 @@
       kv('Growth multiplier', fmtMult(r.growth_multiplier)),
       kv('Maturity multiplier', fmtMult(r.maturity_multiplier)),
       kv('Implied value', fmtUsd(r.implied_value_usd)),
-      kv('Token status', 'none recorded, pre-token')
+      kv('Token status', 'none recorded, pre-token'),
+      kv('Token launch odds', r.odds === undefined ? '—' : (r.odds * 100).toFixed(1) + '% (empirical bin)'),
+      kv('Expected value', r.expected_value === undefined ? '—' : fmtUsd(r.expected_value) + ' = implied x odds'),
+      kv('Net $/hour', r.net_per_hour === undefined ? '—' : fmtUsd(r.net_per_hour) + ' after gas and time'),
+      kv('Payback', r.payback_days === undefined ? '—' : r.payback_days.toFixed(1) + ' days of capital at risk'),
+      kv('Farm ROI', r.roi === undefined ? '—' : r.roi.toFixed(1) + '% on the position')
     ]));
 
     host.appendChild(el('h4', { class: 'fh', text: 'Farm plan' }));
@@ -344,6 +360,8 @@
 
   /* ---------- calibration ---------- */
 
+  /* ---------- calibration ---------- */
+
   function renderCalibration() {
     var host = document.getElementById('cal-body');
     if (host && host.childNodes.length) return;
@@ -351,7 +369,7 @@
     clear(host);
     var pts = D.p || [];
     var w = 520, h = 240, pad = 34;
-    var xs = pts.map(function (p) { return p[0]; }), ys = pts.map(function (p) { return p[1]; });
+    var xs = pts.map(function (p) { return p[0] * 1e6; }), ys = pts.map(function (p) { return p[1]; });
     var lx = Math.log(Math.min.apply(null, xs)), hx = Math.log(Math.max.apply(null, xs));
     var ly = Math.log(Math.min.apply(null, ys)), hy = Math.log(Math.max.apply(null, ys));
     var px = function (x) { return pad + (Math.log(x) - lx) / (hx - lx) * (w - pad - 8); };
@@ -365,7 +383,7 @@
     var y1 = Math.exp(CURVE.i + CURVE.s * Math.log(x1));
     var y2 = Math.exp(CURVE.i + CURVE.s * Math.log(x2));
     svg.push('<line x1="' + px(x1) + '" y1="' + py(y1) + '" x2="' + px(x2) + '" y2="' + py(y2) + '" class="fit"/>');
-    pts.forEach(function (p) { svg.push('<circle cx="' + px(p[0]).toFixed(1) + '" cy="' + py(p[1]).toFixed(1) + '" r="2.1" class="pt"/>'); });
+    pts.forEach(function (p) { svg.push('<circle cx="' + px(p[0] * 1e6).toFixed(1) + '" cy="' + py(p[1]).toFixed(1) + '" r="2.1" class="pt"/>'); });
     svg.push('</svg>');
     host.appendChild(el('div', { class: 'panel' },
       el('h3', { text: 'The fit the model uses' }),
@@ -406,16 +424,78 @@
       el('p', { class: 'fine', text: 'Source: ' + D.r + ', read once at build time. This page fetches nothing; every figure is in rows.js beside it.' })));
   }
 
+  /* ---------- universe ---------- */
+
+  function renderUniverse() {
+    var host = document.getElementById('universe-body');
+    if (!host) return;
+    if (host.childNodes.length) return;
+    clear(host);
+    var U = D.u;
+    if (!U) {
+      host.appendChild(el('p', { class: 'fine', text: 'No universe data in this payload.' }));
+      return;
+    }
+    var L = {};
+    (U.lanes || []).forEach(function (l) { L[l.key] = l; });
+    var aboveList = (U.above_floor || []).slice(0, 24);
+    var houseList = (U.house_rule || []).slice(0, 24);
+
+    function laneCard(lane, extra) {
+      if (!lane) return null;
+      return el('div', { class: 'panel' },
+        el('h3', { text: lane.name + ' \u2014 ' + fmtInt(lane.count) + ' protocols' }),
+        el('p', { text: lane.note || '' }),
+        extra || null);
+    }
+
+    var laneRows = (U.lanes || []).map(function (l) {
+      return el('tr', null,
+        el('td', { text: l.name }),
+        el('td', { class: 'num', text: fmtInt(l.count) }),
+        el('td', { text: l.note }));
+    });
+    laneRows.push(el('tr', null,
+      el('td', { text: 'Total' }),
+      el('td', { class: 'num', text: fmtInt(U.lane_sum) }),
+      el('td', { text: U.accounted ? 'equals the snapshot' : 'does not equal the snapshot' })));
+    var laneTable = el('table', { class: 'mini' });
+    laneTable.appendChild(el('thead', null, el('tr', null, ['Lane', 'Protocols', 'What happens to them'].map(function (x) { return el('th', { text: x }); }))));
+    laneTable.appendChild(el('tbody', null, laneRows));
+    var introPanel = el('div', { class: 'panel' },
+      el('h3', { text: 'Every protocol in the snapshot, in exactly one lane' }),
+      el('p', { text: 'The snapshot holds ' + fmtInt(U.total) + ' protocols. The lanes below partition them with no overlap and no leftovers: ' + fmtInt(U.lane_sum) + ' assigned, ' + (U.accounted ? 'accounted for to the last row' : 'MISMATCH') + '. The board ranks only the first lane; the other three are shown so nothing is dropped silently.' }),
+      laneTable);
+    host.appendChild(introPanel);
+
+    host.appendChild(laneCard(L.ranked));
+    var ab = laneCard(L.above_floor, aboveList.length ? el('ul', { class: 'u-list' }, aboveList.map(function (p) {
+      return el('li', null, el('strong', { text: p.name }), document.createTextNode(' \u00b7 ' + (p.category || 'unclassified') + ' \u00b7 TVL ' + fmtUsd(p.tvl_usd)));
+    })) : null);
+    if (ab) host.appendChild(ab);
+    host.appendChild(laneCard(L.live));
+    var hr = laneCard(L.house_rule, houseList.length ? el('ul', { class: 'u-list' }, houseList.map(function (p) {
+      return el('li', null, el('strong', { text: p.name }), document.createTextNode(' \u00b7 ' + p.reason + ' \u00b7 TVL ' + fmtUsd(p.tvl_usd)));
+    })) : null);
+    if (hr) host.appendChild(hr);
+    if (aboveList.length && (U.above_floor || []).length > aboveList.length) {
+      host.appendChild(el('p', { class: 'fine', text: 'Above-threshold list truncated to ' + aboveList.length + ' of ' + fmtInt((U.above_floor || []).length) + '; the count is the count.' }));
+    }
+    host.appendChild(el('div', { class: 'panel' },
+      el('p', { class: 'fine', text: 'Snapshot ' + D.a + ' \u00b7 floor ' + fmtUsd(D.f) + ' \u00b7 model ' + D.v })));
+  }
+
   /* ---------- views ---------- */
 
   function view(name) {
-    ['board', 'calibration'].forEach(function (v) {
+    ['board', 'calibration', 'universe'].forEach(function (v) {
       var pan = document.getElementById('view-' + v);
       var tab = document.getElementById('tab-' + v);
       if (pan) pan.hidden = v !== name;
       if (tab) tab.classList.toggle('on', v === name);
     });
     if (name === 'calibration') renderCalibration();
+    if (name === 'universe') renderUniverse();
   }
 
   function wire() {
@@ -443,17 +523,20 @@
     if (tb) tb.addEventListener('click', function () { view('board'); });
     var tc = document.getElementById('tab-calibration');
     if (tc) tc.addEventListener('click', function () { view('calibration'); });
+    var tu = document.getElementById('tab-universe');
+    if (tu) tu.addEventListener('click', function () { view('universe'); });
     var dc = document.getElementById('d-close');
     if (dc) dc.addEventListener('click', close);
     document.addEventListener('keydown', function (e) { if (e.key === 'Escape') close(); });
   }
 
-  // Deep links: #cat=Lending&minTvl=10000000 or #detail=<slug> or #calibration
+  // Deep links: #cat=Lending&minTvl=10000000 or #detail=<slug> or #calibration or #universe
   function fromHash() {
     var h = location.hash.replace(/^#/, '');
     if (!h) return;
     if (h.indexOf('detail=') === 0) { open(decodeURIComponent(h.slice(7))); return; }
     if (h === 'calibration') { view('calibration'); return; }
+    if (h === 'universe') { view('universe'); return; }
     h.split('&').forEach(function (kv) {
       var p = kv.split('='), k = p[0], v = decodeURIComponent(p[1] || '');
       if (k === 'q') { state.q = v; var e = document.getElementById('f-q'); if (e) e.value = v; }

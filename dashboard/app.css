@@ -275,6 +275,10 @@ ol.farm li {
 }
 ol.farm li::marker { color: var(--accent-dim); font-family: var(--mono); }
 
+.u-list { margin: var(--sp-3) 0; padding-left: var(--sp-5); list-style: none; }
+.u-list li { margin-bottom: var(--sp-2); color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.5; }
+.u-list li::before { content: '• '; color: var(--accent-dim); margin-right: var(--sp-1); }
+
 /* ---------- footer ---------- */
 
 .foot {

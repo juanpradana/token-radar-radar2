@@ -17,9 +17,10 @@
       <p class="sub">Pre-token protocols, ranked by the value each would plausibly launch at.</p>
     </div>
     <nav class="tabs" role="tablist" aria-label="Views">
-      <button role="tab" id="tab-board" class="on" aria-controls="view-board" aria-selected="true">Board</button>
-      <button role="tab" id="tab-calibration" aria-controls="view-calibration" aria-selected="false">Calibration</button>
-    </nav>
+          <button role="tab" id="tab-board" class="on" aria-controls="view-board" aria-selected="true">Board</button>
+          <button role="tab" id="tab-calibration" aria-controls="view-calibration" aria-selected="false">Calibration</button>
+          <button role="tab" id="tab-universe" aria-controls="view-universe" aria-selected="false">Universe</button>
+        </nav>
   </div>
   <dl class="stats" id="stats"></dl>
   <p class="meta" id="meta"></p>
@@ -73,6 +74,10 @@
     <div id="cal-body"></div>
   </section>
 
+  <section id="view-universe" role="tabpanel" aria-labelledby="tab-universe" hidden>
+    <div id="universe-body"></div>
+  </section>
+
 </main>
 
 <aside id="detail" class="detail" aria-live="polite" aria-label="Protocol detail">
@@ -84,7 +89,7 @@
   <p>Ranking, calibration and farm plans are generated from the sealed snapshot at build time. This page runs from disk with no network, no framework and no tracker: every figure it shows is in <code>rows.js</code> beside it.</p>
 </footer>
 
-<script src="rows.js"></script>
+<script src="rows.data"></script>
 <script src="app.js"></script>
 </body>
 </html>

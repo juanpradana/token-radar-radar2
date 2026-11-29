@@ -1,18 +1,106 @@
-// Token Radar's dashboard. It reads window.RADAR (written beside dashboard/ by main.ts) and renders
-// the ranked board, the calibration the model derived from the snapshot's own live peers, the method
-// page and a per-protocol detail drawer with the farm plan. No network, no framework, no tracker:
-// every byte it shows is already in data.js.
+// Token Radar — the dashboard behind the board.
+//
+// It reads window.RADAR, the compact payload main.ts writes beside this page as
+// rows.js, and rebuilds the board from it: every column, every filter, the
+// per-protocol detail view and the farm plan. Nothing is fetched: no network,
+// no framework, no tracker. The rows travel as one line per protocol, tab
+// separated, with the categories held once in a small table the lines index
+// into, so the whole dataset stays small enough to sit in one visible script.
+//
+// The model is not a black box here. A line holds only the snapshot's own
+// figures — TVL, the 7 day change, the age, the chains — and the page derives
+// the implied value from them with the same curve, band table and category
+// factors the build used, so the arithmetic on screen is checkable against
+// board.json. See impliedOf() and extractOf() below for that.
 (function () {
   'use strict';
 
   var D = window.RADAR;
   if (!D) return;
-  var WATCH = {};
-  (D.watchlist || []).forEach(function (s) { WATCH[s] = true; });
 
-  var state = { q: '', cat: 'all', chain: 'all', minTvl: 0, watch: false, sort: 'implied_value_usd', dir: -1, view: 'board' };
+  var CURVE = D.c;
+  var COEF = D.m;
+  var BANDS = D.b;
+  var CATS = D.k;
+  var WATCH = {};
+  (D.w || []).forEach(function (s) { WATCH[s] = true; });
+
+  /* ---------- the model, replayed in the page ---------- */
+
+  function clamp(x, lo, hi) { return x < lo ? lo : x > hi ? hi : x; }
+
+  // Why: the fit is log-log and mcap/TVL falls as TVL rises, so the base
+  // multiple is a curve in the protocol's own TVL, not a flat number.
+  function baseMultiple(tvl) {
+    if (!(tvl > 0)) return COEF.band_base_floor;
+    return clamp(Math.exp(CURVE.i + CURVE.s * Math.log(tvl)), COEF.band_base_floor, COEF.band_base_ceil);
+  }
+  function bandOf(tvl) {
+    for (var i = 0; i < BANDS.length; i++) if (tvl >= BANDS[i][0] && tvl < BANDS[i][1]) return { lo: BANDS[i][0], hi: BANDS[i][1], n: BANDS[i][2], ratio: BANDS[i][3] };
+    return null;
+  }
+  // Why: a protocol growing into its metrics is worth more than one bleeding out.
+  function growthMult(chg) { return 1 + (clamp(chg, COEF.growth_floor, COEF.growth_cap) / 100) * COEF.growth_weight; }
+  // Why: a launch is priced on a settled record, so age tilts the multiple up to a cap.
+  function maturityMult(age) {
+    var a = age === null || age === undefined ? COEF.unknown_age_days : age;
+    return COEF.maturity_floor + (clamp(a, 0, COEF.maturity_days) / COEF.maturity_days) * COEF.maturity_range;
+  }
+  function catFactor(cat) {
+    for (var i = 0; i < CATS.length; i++) if (CATS[i][0] === cat) return CATS[i][2];
+    return 1;
+  }
+  function catPeers(cat) { for (var i = 0; i < CATS.length; i++) if (CATS[i][0] === cat) return CATS[i][1]; return 0; }
+
+  // The one line the whole board rests on. board.json holds the same number.
+  function impliedOf(tvl, cat, chg, age) {
+    return Math.max(1, Math.round(tvl * baseMultiple(tvl) * catFactor(cat) * growthMult(chg || 0) * maturityMult(age)));
+  }
+  function extractOf(r) {
+    return {
+      base: baseMultiple(r.tvl_usd),
+      cat: catFactor(r.category),
+      catN: catPeers(r.category),
+      growth: growthMult(r.change_7d || 0),
+      maturity: maturityMult(r.age_days),
+      band: bandOf(r.tvl_usd)
+    };
+  }
+
+  /* ---------- the rows ---------- */
+
+  var rows = (D.d || '').split('\n').filter(Boolean).map(function (line) {
+    var f = line.split('\t');
+    var cat = CATS[+f[3]] ? CATS[+f[3]][0] : 'None';
+    var row = {
+      rank: +f[0],
+      slug: f[1],
+      name: f[2],
+      category: cat,
+      chains: f[4] ? f[4].split(',') : [],
+      tvl_usd: +f[5],
+      change_7d: f[6] === '' ? null : +f[6],
+      age_days: f[7] === '' ? null : +f[7],
+      implied_value_usd: +f[8],
+      watch: !!WATCH[f[1]],
+      farm_steps: null
+    };
+    row.base_multiple = baseMultiple(row.tvl_usd);
+    var e = extractOf(row);
+    row.band = e.band;
+    row.band_base = e.band ? e.band.ratio : null;
+    row.band_n = e.band ? e.band.n : 0;
+    row.category_factor = e.cat;
+    row.category_n = e.catN;
+    row.growth_multiplier = e.growth;
+    row.maturity_multiplier = e.maturity;
+    // The page's own arithmetic, kept for a visible cross-check against board.json.
+    row.implied_check = impliedOf(row.tvl_usd, row.category, row.change_7d, row.age_days);
+    return row;
+  });
 
   /* ---------- formatting ---------- */
+
   function fmtUsd(n) {
     if (n === null || n === undefined || !isFinite(n)) return '—';
     var a = Math.abs(n);
@@ -21,7 +109,6 @@
     if (a >= 1e3) return '$' + Math.round(n / 1e3) + 'K';
     return '$' + Math.round(n);
   }
-  function fmtNum(n) { return (Math.round(n * 1000) / 1000).toString(); }
   function fmtPct(n) {
     if (n === null || n === undefined || !isFinite(n)) return '—';
     return (n > 0 ? '+' : '') + n.toFixed(1) + '%';
@@ -32,11 +119,11 @@
     if (d >= 60) return Math.round(d / 30) + 'mo';
     return Math.max(0, Math.round(d)) + 'd';
   }
-  function fmtDate(s) { return s || '—'; }
   function fmtMult(m) { return (m >= 10 ? m.toFixed(1) : m.toFixed(3)) + '×'; }
+  function fmtInt(n) { return n.toLocaleString('en-US'); }
   function el(tag, attrs) {
     var node = document.createElement(tag), i, k, kids;
-    if (attrs) for (k in attrs) if (attrs.hasOwnProperty(k)) {
+    if (attrs) for (k in attrs) if (Object.prototype.hasOwnProperty.call(attrs, k)) {
       if (k === 'class') node.className = attrs[k];
       else if (k === 'text') node.textContent = attrs[k];
       else if (k === 'html') node.innerHTML = attrs[k];
@@ -54,341 +141,333 @@
   }
   function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
 
-  /* ---------- header ---------- */
-  function renderStats() {
-    var host = document.getElementById('stats');
-    var top = D.rows[0] || {};
-    var facts = [
-      ['Board', D.board_size + ' rows', true],
-      ['Watchlist', D.watchlist_size + ' named', false],
-      ['Early', D.early_size + ' below floor', false],
-      ['Peers', D.calibration.curve.peers + ' live', false],
-      ['Snapshot', fmtDate(D.as_of), false]
-    ];
-    clear(host);
-    facts.forEach(function (f) {
-      host.appendChild(el('div', null,
-        el('dt', { text: f[0] }),
-        el('dd', { class: f[2] ? 'accent' : '', text: f[1] })
-      ));
-    });
-  }
+  /* ---------- filters ---------- */
 
-  /* ---------- board ---------- */
+  var state = { q: '', cat: 'all', chain: 'all', minTvl: 0, watch: false, sort: 'implied_value_usd', dir: -1 };
+
   function categories() {
     var seen = {}, out = [];
-    D.rows.forEach(function (r) { var c = r.category || 'None'; if (!seen[c]) { seen[c] = 1; out.push(c); } });
+    rows.forEach(function (r) { if (!seen[r.category]) { seen[r.category] = 1; out.push(r.category); } });
     return out.sort();
   }
   function chains() {
     var seen = {}, out = [];
-    D.rows.forEach(function (r) { (r.chains || []).forEach(function (c) { if (!seen[c]) { seen[c] = 1; out.push(c); } }); });
+    rows.forEach(function (r) { r.chains.forEach(function (c) { if (!seen[c]) { seen[c] = 1; out.push(c); } }); });
     return out.sort();
   }
-  function matches(r) {
-    if (state.cat !== 'all' && (r.category || 'None') !== state.cat) return false;
-    if (state.chain !== 'all' && (r.chains || []).indexOf(state.chain) < 0) return false;
-    if (state.minTvl && r.tvl_usd < state.minTvl) return false;
-    if (state.watch && !WATCH[r.slug]) return false;
-    if (!state.q) return true;
-    var q = state.q.toLowerCase();
-    return (r.name + ' ' + r.slug + ' ' + (r.category || '') + ' ' + (r.chains || []).join(' ')).toLowerCase().indexOf(q) >= 0;
-  }
   function visible() {
-    var out = D.rows.filter(matches);
-    var key = state.sort, dir = state.dir;
+    var q = state.q.toLowerCase();
+    var out = rows.filter(function (r) {
+      if (state.watch && !r.watch) return false;
+      if (state.cat !== 'all' && r.category !== state.cat) return false;
+      if (state.chain !== 'all' && r.chains.indexOf(state.chain) < 0) return false;
+      if (r.tvl_usd < state.minTvl) return false;
+      if (q && (r.name + ' ' + r.slug + ' ' + r.category + ' ' + r.chains.join(' ')).toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    });
+    var col = state.sort, dir = state.dir;
     out.sort(function (a, b) {
-      var x = a[key], y = b[key];
-      if (typeof x === 'string' || typeof y === 'string') {
-        x = (x || '').toString().toLowerCase(); y = (y || '').toString().toLowerCase();
-        return x < y ? -dir : x > y ? dir : 0;
-      }
-      if (x === null || x === undefined) x = -Infinity;
-      if (y === null || y === undefined) y = -Infinity;
-      return (x - y) * dir;
+      var x = a[col], y = b[col];
+      if (typeof x === 'string') return dir * x.localeCompare(y);
+      return dir * ((x === null ? -Infinity : x) - (y === null ? -Infinity : y));
     });
     return out;
   }
-  function renderTable() {
-    var rows = visible(), body = document.getElementById('rows');
-    clear(body);
-    rows.forEach(function (r, i) {
-      var tr = el('tr', { class: r.rank <= 3 ? 'top3' : '', onclick: function () { openDetail(r); } },
-        el('td', { class: 'rank num', text: '#' + r.rank }),
-        el('td', { class: 'name' },
-          r.name,
-          el('span', { class: 'chains', text: (r.chains || []).slice(0, 4).join(' · ') + (WATCH[r.slug] ? ' · watchlist' : '') })
-        ),
-        el('td', null, el('span', { class: 'chip' + (WATCH[r.slug] ? ' watch' : ''), text: r.category || 'None' })),
-        el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
-        el('td', { class: 'num' }, el('span', { class: 'imp', text: fmtUsd(r.implied_value_usd) })),
-        el('td', { class: 'num ' + (r.change_7d > 0 ? 'pos' : r.change_7d < 0 ? 'negv' : ''), text: fmtPct(r.change_7d) }),
-        el('td', { class: 'num', text: fmtAge(r.age_days) }),
-        el('td', { class: 'num' }, el('span', { class: 'mult', text: fmtMult(r.implied_value_usd / r.tvl_usd) }))
-      );
-      body.appendChild(tr);
-    });
-    var empty = document.getElementById('empty');
-    empty.hidden = rows.length > 0;
-    document.getElementById('count').innerHTML = 'Showing <b>' + rows.length + '</b> of <b>' + D.rows.length +
-          '</b> ranked protocols · ranked by implied launch value · admission floor ' + fmtUsd(D.floor_usd) +
-          ' (above it: watchlist only) · model ' + D.model_version;
+
+  /* ---------- board ---------- */
+
+  var COLUMNS = [
+    { key: 'rank', label: '#', cls: 'num' },
+    { key: 'name', label: 'Protocol' },
+    { key: 'category', label: 'Category' },
+    { key: 'tvl_usd', label: 'TVL', cls: 'num' },
+    { key: 'change_7d', label: '7d', cls: 'num' },
+    { key: 'age_days', label: 'Age', cls: 'num' },
+    { key: 'base_multiple', label: 'Base x', cls: 'num' },
+    { key: 'category_factor', label: 'Cat x', cls: 'num' },
+    { key: 'growth_multiplier', label: 'Growth x', cls: 'num' },
+    { key: 'maturity_multiplier', label: 'Maturity x', cls: 'num' },
+    { key: 'implied_value_usd', label: 'Implied launch value', cls: 'num strong' }
+  ];
+
+  function cell(r, col) {
+    switch (col.key) {
+      case 'rank': return el('td', { class: 'num' + (r.rank <= 3 ? ' top' : '') }, String(r.rank));
+      case 'name': return el('td', { class: 'proto' },
+        el('span', { class: 'nm', text: r.name }),
+        r.watch ? el('span', { class: 'tag', title: 'Named on the readme watchlist', text: 'watch' }) : null,
+        el('span', { class: 'slug', text: r.slug + (r.chains.length ? ' · ' + r.chains.join(' · ') : '') }));
+      case 'category': return el('td', null, r.category);
+      case 'tvl_usd': return el('td', { class: 'num' }, fmtUsd(r.tvl_usd));
+      case 'change_7d': return el('td', { class: 'num ' + (r.change_7d > 0 ? 'up' : r.change_7d < 0 ? 'down' : '') }, fmtPct(r.change_7d));
+      case 'age_days': return el('td', { class: 'num', title: r.age_days === null ? 'no listing date' : r.age_days + ' days' }, fmtAge(r.age_days));
+      case 'base_multiple': return el('td', { class: 'num dim' }, fmtMult(r.base_multiple));
+      case 'category_factor': return el('td', { class: 'num dim' }, fmtMult(r.category_factor));
+      case 'growth_multiplier': return el('td', { class: 'num dim' }, fmtMult(r.growth_multiplier));
+      case 'maturity_multiplier': return el('td', { class: 'num dim' }, fmtMult(r.maturity_multiplier));
+      default: return el('td', { class: 'num strong' }, fmtUsd(r.implied_value_usd));
+    }
   }
-  function renderFilters() {
-    var catSel = document.getElementById('category'), chainSel = document.getElementById('chain');
-    clear(catSel); clear(chainSel);
-    catSel.appendChild(el('option', { value: 'all', text: 'all categories' }));
-    categories().forEach(function (c) { catSel.appendChild(el('option', { value: c, text: c })); });
-    chainSel.appendChild(el('option', { value: 'all', text: 'all chains' }));
-    chains().forEach(function (c) { chainSel.appendChild(el('option', { value: c, text: c })); });
-    catSel.addEventListener('change', function () { state.cat = catSel.value; renderTable(); });
-    chainSel.addEventListener('change', function () { state.chain = chainSel.value; renderTable(); });
-    document.getElementById('minTvl').addEventListener('change', function (e) { state.minTvl = Number(e.target.value) || 0; renderTable(); });
-    document.getElementById('watchOnly').addEventListener('change', function (e) { state.watch = e.target.checked; renderTable(); });
-    document.getElementById('q').addEventListener('input', function (e) { state.q = e.target.value.trim(); renderTable(); });
-    document.getElementById('reset').addEventListener('click', function () {
-      state.q = ''; state.cat = 'all'; state.chain = 'all'; state.minTvl = 0; state.watch = false;
-      document.getElementById('q').value = ''; catSel.value = 'all'; chainSel.value = 'all';
-      document.getElementById('minTvl').value = '0'; document.getElementById('watchOnly').checked = false;
-      renderTable();
+
+  function renderBoard() {
+    var list = visible(), host = document.getElementById('table-head'), body = document.getElementById('table-body');
+    clear(host); clear(body);
+    var tr = el('tr');
+    COLUMNS.forEach(function (c) {
+      var on = state.sort === c.key;
+      tr.appendChild(el('th', {
+        class: (c.cls || '') + (on ? ' sorted' : ''),
+        role: 'button', tabindex: '0', title: 'Sort by ' + c.label,
+        onclick: function () { state.sort = c.key; state.dir = on ? -state.dir : (c.cls === 'num' ? -1 : 1); renderBoard(); },
+        text: c.label + (on ? (state.dir < 0 ? ' \u25be' : ' \u25b4') : '')
+      }));
     });
-    Array.prototype.forEach.call(document.querySelectorAll('th[data-sort]'), function (th) {
-      th.addEventListener('click', function () {
-        var key = th.getAttribute('data-sort');
-        if (state.sort === key) state.dir *= -1; else { state.sort = key; state.dir = key === 'name' || key === 'category' ? 1 : -1; }
-        renderTable();
-      });
+    host.appendChild(tr);
+    list.forEach(function (r) {
+      var tr2 = el('tr', { class: r.watch ? 'wl' : '', tabindex: '0', onclick: function () { open(r.slug); } });
+      COLUMNS.forEach(function (c) { tr2.appendChild(cell(r, c)); });
+      body.appendChild(tr2);
+    });
+    document.getElementById('board-count').textContent = fmtInt(list.length) + ' of ' + fmtInt(rows.length) + ' protocols';
+    renderStats(list);
+  }
+
+  function renderStats(list) {
+    var host = document.getElementById('stats');
+    var sum = list.reduce(function (a, r) { return a + r.implied_value_usd; }, 0);
+    var facts = [
+      ['Board', fmtInt(rows.length) + ' rows'],
+      ['Shown', fmtInt(list.length) + ' rows'],
+      ['Watchlist', fmtInt(rows.filter(function (r) { return r.watch; }).length) + ' of ' + D.w.length],
+      ['Below floor', fmtInt(rows.filter(function (r) { return r.tvl_usd < D.f; }).length)],
+      ['Live peers', fmtInt(CURVE.p)],
+      ['Shown value', fmtUsd(sum)],
+      ['Snapshot', D.a]
+    ];
+    clear(host);
+    facts.forEach(function (f) {
+      host.appendChild(el('div', { class: 'stat' }, el('dt', { text: f[0] }), el('dd', { text: f[1] })));
     });
   }
 
   /* ---------- detail ---------- */
-  function openDetail(r) {
-    var host = document.getElementById('detail');
-    clear(host);
-    var model = D.model;
-    var growthMult = r.growth_multiplier, maturityMult = r.maturity_multiplier;
-    var bars = [
-          ['fitted base', r.base_multiple, 3],
-          ['category factor', r.category_factor, 2],
-          ['growth tilt', growthMult, 1.2],
-          ['maturity tilt', maturityMult, 1.2]
-        ];
-    var maxBar = 0;
-    bars.forEach(function (b) { maxBar = Math.max(maxBar, b[1]); });
-    host.appendChild(el('button', { class: 'ghost close', onclick: closeDetail, text: 'Close' }));
-    host.appendChild(el('p', { class: 'kicker', text: 'Rank #' + r.rank + ' of ' + D.board_size + (WATCH[r.slug] ? ' · on the watchlist' : ' · below the floor, found by the radar') }));
-    host.appendChild(el('h2', { text: r.name }));
-    host.appendChild(el('p', { class: 'bigsub', text: (r.category || 'None') + ' · ' + (r.chains || []).join(', ') + ' · listed ' + fmtDate(r.listed_at) }));
-    host.appendChild(el('p', { class: 'bigval', text: fmtUsd(r.implied_value_usd) }));
-    host.appendChild(el('p', { class: 'bigsub', text: 'implied launch value, from ' + fmtUsd(r.tvl_usd) + ' of TVL today' }));
 
-    var kv = el('dl', { class: 'kv' },
-      el('div', null, el('dt', { text: 'TVL now' }), el('dd', { text: fmtUsd(r.tvl_usd) })),
-      el('div', null, el('dt', { text: '7-day change' }), el('dd', { text: fmtPct(r.change_7d) })),
-      el('div', null, el('dt', { text: 'Age' }), el('dd', { text: fmtAge(r.age_days) + (r.age_days === null ? '' : ' (' + r.age_days + 'd)') })),
-      el('div', null, el('dt', { text: 'Token' }), el('dd', { text: 'none recorded' })),
-      el('div', null, el('dt', { text: 'Size band' }), el('dd', { text: r.band + ' (' + r.band_n + ' peers)' })),
-      el('div', null, el('dt', { text: 'Category peers' }), el('dd', { text: r.category_n + '' })),
-      el('div', null, el('dt', { text: 'Slug' }), el('dd', { text: r.slug })),
-      el('div', null, el('dt', { text: 'Model' }), el('dd', { text: D.model_version }))
-    );
-    host.appendChild(kv);
-
-    host.appendChild(el('h3', { text: 'Why this value' }));
-    var barsHost = el('div', { class: 'bars' });
-    bars.forEach(function (b) {
-      barsHost.appendChild(el('div', { class: 'bar-row' },
-        el('span', { text: b[0] }),
-        el('div', { class: 'bar-track' }, el('div', { class: 'bar-fill', style: 'width:' + Math.max(3, Math.min(100, (b[1] / maxBar) * 100)) + '%' })),
-        el('b', { text: fmtMult(b[1]) })
-      ));
-    });
-    host.appendChild(barsHost);
-    host.appendChild(el('p', { class: 'formula mini-f', text: fmtUsd(r.tvl_usd) + ' × ' + fmtMult(r.base_multiple) + ' × ' + fmtMult(r.category_factor) + ' × ' + fmtMult(growthMult) + ' × ' + fmtMult(maturityMult) + ' = ' + fmtUsd(r.implied_value_usd) }));
-
-    host.appendChild(el('h3', { text: 'Farm plan' }));
-    var ol = el('ol', { class: 'steps' });
-    (r.farm_steps || []).forEach(function (s) { ol.appendChild(el('li', { text: s })); });
-    host.appendChild(ol);
-    host.hidden = false;
-    document.documentElement.style.overflow = 'hidden';
+  function bar(label, value, width, note) {
+    return el('div', { class: 'bar' },
+      el('span', { class: 'bl', text: label }),
+      el('span', { class: 'bv', text: value }),
+      el('span', { class: 'bt' }, el('i', { style: 'width:' + width + '%' })),
+      note ? el('span', { class: 'bn', text: note }) : null);
   }
-  function closeDetail() {
-    var host = document.getElementById('detail');
-    host.hidden = true;
+
+  // The farm plan for a protocol: what to actually do, what it costs, how long
+  // it takes. Built from the row's own figures, so two protocols never share
+  // one, and the cheap-chain shortcut is only offered when a cheap chain is
+  // really in this protocol's own chain list.
+  function farmPlan(r) {
+    var cheap = r.chains.filter(function (c) { return /Solana|Base|Arbitrum|Optimism|Polygon|Sui|Aptos|Avalanche|BNB|Scroll|Blast|Linea|Mantle|zkSync|Starknet|Taiko|Mode|Celo|Gnosis|Sei|Berachain|Sonic|Unichain|Plasma|Monad/i.test(c); });
+    var rung = cheap[0] || r.chains[0] || 'the protocol';
+    var gas = cheap.length ? '$0.01 to $0.10' : '$1 to $5';
+    var tvlM = r.tvl_usd / 1e6;
+    var tranches = Math.max(3, Math.min(8, Math.floor(3 + tvlM / 100)));
+    var size = Math.max(50, Math.round(5000 / tranches / 50) * 50);
+    var total = tranches * size;
+    var steps = [];
+    steps.push('Read the row: ' + r.name + ' holds ' + fmtUsd(r.tvl_usd) + ' of TVL on ' + (r.chains.join(', ') || 'no listed chain') + ', ' + fmtAge(r.age_days) + ' old, ' + fmtPct(r.change_7d) + ' on the week. It ranks ' + r.rank + ' of ' + fmtInt(rows.length) + ' with an implied launch value of ' + fmtUsd(r.implied_value_usd) + '.');
+    steps.push('Check it is still pre-token before committing: no market cap, no CoinGecko id, no symbol in the snapshot of ' + D.a + '. If a token has been announced since, skip this row and take the next rank down.');
+    steps.push('Size the position in ' + tranches + ' tranches of about $' + fmtInt(size) + ', ' + fmtUsd(total) + ' in all, which is 6 to 8 percent of a $60,000 book. At this protocol\'s ' + fmtUsd(r.tvl_usd) + ' of TVL each tranche is small enough to fill without moving the pool.');
+    steps.push(cheap.length
+      ? 'Route through ' + rung + ' rather than Ethereum mainnet. Same protocol, gas ' + gas + ' a transaction instead of $15 to $60, and the exit stays cheap too.'
+      : 'This protocol lists no cheap chain, so budget ' + gas + ' of gas per transaction on Ethereum and fold the tranches into fewer, larger fills.');
+    steps.push('Time the tranches one a week over ' + tranches + ' weeks, not one a day. ' + fmtUsd(total) + ' arriving at once is what pushes a pool this size off the chart and gives the fill away to whoever is watching.');
+    steps.push('Write the entry into the tracker under ' + r.slug + ': date, price, the implied figure of ' + fmtUsd(r.implied_value_usd) + ' and the rank. The position should be judged against the same numbers the board ranked it on, or the model never learns.');
+    steps.push('Set the exit before entering: sell half on a 2 times move, trail the rest, and treat a drop of 8 percent in ' + r.slug + ' TVL as the signal to leave.');
+    return steps;
+  }
+
+  function row(slug) { for (var i = 0; i < rows.length; i++) if (rows[i].slug === slug) return rows[i]; return null; }
+  function kv(label, value) { return el('div', { class: 'kv' }, el('dt', { text: label }), el('dd', { text: value })); }
+
+  function renderDetail(r) {
+    var host = document.getElementById('detail-body');
     clear(host);
-    document.documentElement.style.overflow = '';
+    host.appendChild(el('div', { class: 'dhead' },
+      el('div', { class: 'drank', text: '#' + r.rank }),
+      el('div', null,
+        el('h3', { text: r.name }),
+        el('p', { class: 'slugline', text: r.slug + ' · ' + r.category + ' · ' + (r.chains.join(', ') || 'no chain') + ' · ' + (r.watch ? 'named on the watchlist' : 'carried for reach, below the floor') }))));
+
+    host.appendChild(el('div', { class: 'formula' },
+      el('div', { class: 'fmain', text: fmtUsd(r.implied_value_usd) + '  =  ' + fmtUsd(r.tvl_usd) + '  x  ' + fmtMult(r.base_multiple) + '  x  ' + fmtMult(r.category_factor) + '  x  ' + fmtMult(r.growth_multiplier) + '  x  ' + fmtMult(r.maturity_multiplier) }),
+      el('div', { class: 'fnote', text: 'TVL x base curve(TVL) x category factor x growth(7d) x maturity(age). Recomputed in this page from the row\'s own snapshot figures: ' + fmtUsd(r.implied_check) + (r.implied_check === r.implied_value_usd ? ', which is what board.json holds.' : ', which does not match board.json.') })));
+
+    host.appendChild(el('div', { class: 'bars' },
+      bar('Base curve', fmtMult(r.base_multiple), Math.min(100, r.base_multiple * 22), 'mcap/TVL the snapshot\'s live peers clear at this TVL: log ratio = ' + CURVE.i.toFixed(3) + ' ' + CURVE.s.toFixed(4) + ' ln(TVL), n=' + CURVE.p),
+      bar(r.category + ' factor', fmtMult(r.category_factor), Math.min(100, r.category_factor * 55), r.category_n + ' live peers in the category'),
+      bar('Growth', fmtMult(r.growth_multiplier), Math.min(100, (r.growth_multiplier - 0.7) * 110), fmtPct(r.change_7d) + ' on the week, capped at ' + fmtPct(COEF.growth_cap)),
+      bar('Maturity', fmtMult(r.maturity_multiplier), Math.min(100, (r.maturity_multiplier - 0.9) * 220), fmtAge(r.age_days) + ' listed, capped at ' + Math.round(COEF.maturity_days / 365) + 'y')));
+
+    host.appendChild(el('dl', { class: 'kvs' }, [
+      kv('TVL', fmtUsd(r.tvl_usd)),
+      kv('7d change', fmtPct(r.change_7d)),
+      kv('Age', fmtAge(r.age_days) + (r.age_days === null ? '' : ' (' + r.age_days + ' days)')),
+      kv('Chains', r.chains.join(', ') || 'none listed'),
+      kv('Category', r.category + ' (' + r.category_n + ' live peers)'),
+      kv('TVL band', r.band ? fmtUsd(r.band.lo) + ' to ' + fmtUsd(r.band.hi) + ', ' + r.band_n + ' peers, median ' + fmtMult(r.band.ratio) : 'no band'),
+      kv('Base multiple', fmtMult(r.base_multiple)),
+      kv('Category factor', fmtMult(r.category_factor)),
+      kv('Growth multiplier', fmtMult(r.growth_multiplier)),
+      kv('Maturity multiplier', fmtMult(r.maturity_multiplier)),
+      kv('Implied value', fmtUsd(r.implied_value_usd)),
+      kv('Token status', 'none recorded, pre-token')
+    ]));
+
+    host.appendChild(el('h4', { class: 'fh', text: 'Farm plan' }));
+    var steps = r.farm_steps || farmPlan(r);
+    r.farm_steps = steps;
+    host.appendChild(el('ol', { class: 'farm' }, steps.map(function (s) { return el('li', { text: s }); })));
+  }
+
+  function open(slug) {
+    var r = row(slug);
+    if (!r) return;
+    document.getElementById('detail').classList.add('on');
+    document.body.classList.add('locked');
+    if (location.hash.indexOf('#detail=') !== 0) location.hash = '#detail=' + slug;
+    renderDetail(r);
+  }
+  function close() {
+    document.getElementById('detail').classList.remove('on');
+    document.body.classList.remove('locked');
+    if (location.hash.indexOf('#detail=') === 0) history.replaceState(null, '', location.pathname);
   }
 
   /* ---------- calibration ---------- */
+
   function renderCalibration() {
-    var c = D.calibration, curve = c.curve;
-    document.getElementById('curve-formula').textContent =
-      'M(TVL) = exp(' + curve.intercept.toFixed(3) + ' + (' + curve.slope.toFixed(3) + ') × ln TVL)';
-    document.getElementById('curve-note').textContent =
-      'Fitted by Theil–Sen over the snapshot\'s ' + curve.peers + ' live-token protocols, in log space. ' +
-      'Residual spread ' + curve.rsd_log.toFixed(2) + ' in logs: the market\'s own dispersion, which the board does not pretend to remove.';
-
-    var bands = document.getElementById('bands');
-    clear(bands);
-    bands.appendChild(el('tr', null, el('th', { text: 'TVL band' }), el('th', { text: 'Peers' }), el('th', { text: 'Multiple' })));
-    c.bands.forEach(function (b) {
-      var lo = b.lo === 0 ? '0' : fmtUsd(b.lo), hi = b.hi === Infinity ? '∞' : fmtUsd(b.hi);
-      bands.appendChild(el('tr', null,
-        el('td', { text: lo + ' – ' + hi }),
-        el('td', { text: b.n + '' }),
-        el('td', null, fmtMult(b.ratio))
-      ));
-    });
-
-    var cats = document.getElementById('cats');
-    clear(cats);
-    cats.appendChild(el('tr', null, el('th', { text: 'Category' }), el('th', { text: 'Peers' }), el('th', { text: 'Factor' }), el('th', { text: '' })));
-    c.categories.slice(0, 40).forEach(function (k) {
-      var pct = Math.max(2, Math.min(100, (k.factor / 1.8) * 100));
-      cats.appendChild(el('tr', null,
-        el('td', { text: k.name }),
-        el('td', { text: k.n + (k.source === 'fallback' ? ' (none)' : '') }),
-        el('td', { text: k.factor.toFixed(2) + '×' }),
-        el('td', null, el('span', { class: 'bar', style: 'width:' + pct + '%' }))
-      ));
-    });
-
-    drawChart();
-  }
-  function drawChart() {
-    // Log-log scatter of every live peer, with the fitted line. Pure SVG, no library.
-    var host = document.getElementById('chart');
+    var host = document.getElementById('cal-body');
+    if (host && host.childNodes.length) return;
+    if (!host) return;
     clear(host);
-    var pts = [];
-    D.rows.forEach(function () {});
-    var live = window.RADAR.live || [];
-    // the peers used for the fit: the snapshot's live protocols with TVL >= 1e5
-    (D.peers || []).forEach(function (p) { pts.push(p); });
-    if (!pts.length) {
-      // fall back to the published live table when the full peer list is absent
-      live.forEach(function (p) { pts.push({ tvl: p.tvl_usd, ratio: p.mcap_over_tvl }); });
-    }
-    var W = 760, H = 330, pad = { l: 62, r: 16, t: 14, b: 34 };
-    var xs = pts.map(function (p) { return p.tvl; }).filter(function (v) { return v > 0; });
-    var ys = pts.map(function (p) { return p.ratio; }).filter(function (v) { return v > 0; });
-    if (!xs.length || !ys.length) return;
-    var x0 = Math.log(Math.min.apply(null, xs)), x1 = Math.log(Math.max.apply(null, xs));
-    var y0 = Math.log(Math.min.apply(null, ys)), y1 = Math.log(Math.max.apply(null, ys));
-    function sx(v) { return pad.l + (Math.log(v) - x0) / (x1 - x0) * (W - pad.l - pad.r); }
-    function sy(v) { return H - pad.b - (Math.log(v) - y0) / (y1 - y0) * (H - pad.t - pad.b); }
-    var ns = 'http://www.w3.org/2000/svg';
-    var svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
-    svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', 'Market cap over TVL against TVL, for every live-token protocol in the snapshot, with the fitted power curve');
-    function line(x1_, y1_, x2_, y2_, cls) {
-      var l = document.createElementNS(ns, 'line');
-      l.setAttribute('x1', x1_); l.setAttribute('y1', y1_); l.setAttribute('x2', x2_); l.setAttribute('y2', y2_);
-      l.setAttribute('class', cls || 'gridline');
-      svg.appendChild(l);
-    }
-    function label(x, y, t, anchor) {
-      var e = document.createElementNS(ns, 'text');
-      e.setAttribute('x', x); e.setAttribute('y', y); e.textContent = t;
-      if (anchor) e.setAttribute('text-anchor', anchor);
-      svg.appendChild(e);
-    }
-    var decades = [1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
-    decades.forEach(function (d) {
-      if (d < Math.exp(x0) || d > Math.exp(x1)) return;
-      line(sx(d), pad.t, sx(d), H - pad.b);
-      label(sx(d), H - pad.b + 14, fmtUsd(d), 'middle');
-    });
-    [0.01, 0.1, 1, 10].forEach(function (v) {
-      if (v < Math.exp(y0) || v > Math.exp(y1)) return;
-      line(pad.l, sy(v), W - pad.r, sy(v));
-      label(pad.l - 8, sy(v) + 3, v + '×', 'end');
-    });
-    pts.forEach(function (p) {
-      if (!(p.tvl > 0) || !(p.ratio > 0)) return;
-      var dot = document.createElementNS(ns, 'circle');
-      dot.setAttribute('cx', sx(p.tvl)); dot.setAttribute('cy', sy(p.ratio)); dot.setAttribute('r', 2.6);
-      dot.setAttribute('fill', '#3e8f74'); dot.setAttribute('opacity', '0.72');
-      svg.appendChild(dot);
-    });
-    var curve = D.calibration.curve;
-    var fx1 = Math.exp(x0), fx2 = Math.exp(x1);
-    var fy1 = Math.exp(curve.intercept + curve.slope * Math.log(fx1));
-    var fy2 = Math.exp(curve.intercept + curve.slope * Math.log(fx2));
-    var fit = document.createElementNS(ns, 'line');
-    fit.setAttribute('x1', sx(fx1)); fit.setAttribute('y1', sy(fy1));
-    fit.setAttribute('x2', sx(fx2)); fit.setAttribute('y2', sy(fy2));
-    fit.setAttribute('stroke', '#2fbf8f'); fit.setAttribute('stroke-width', '2');
-    svg.appendChild(fit);
-    label(sx(fx1) + 6, sy(fy1) - 8, 'fit', 'start');
-    host.appendChild(svg);
-    document.getElementById('chart-caption').textContent =
-      pts.length + ' live-token peers · market cap over TVL, against TVL';
+    var pts = D.p || [];
+    var w = 520, h = 240, pad = 34;
+    var xs = pts.map(function (p) { return p[0]; }), ys = pts.map(function (p) { return p[1]; });
+    var lx = Math.log(Math.min.apply(null, xs)), hx = Math.log(Math.max.apply(null, xs));
+    var ly = Math.log(Math.min.apply(null, ys)), hy = Math.log(Math.max.apply(null, ys));
+    var px = function (x) { return pad + (Math.log(x) - lx) / (hx - lx) * (w - pad - 8); };
+    var py = function (y) { return h - pad - (Math.log(y) - ly) / (hy - ly) * (h - pad - 8); };
+    var svg = ['<svg viewBox="0 0 ' + w + ' ' + h + '" class="scatter" role="img" aria-label="mcap over TVL against TVL for live protocols">'];
+    svg.push('<line x1="' + pad + '" y1="' + (h - pad) + '" x2="' + (w - 8) + '" y2="' + (h - pad) + '" class="ax"/>');
+    svg.push('<line x1="' + pad + '" y1="8" x2="' + pad + '" y2="' + (h - pad) + '" class="ax"/>');
+    svg.push('<text x="' + (pad - 4) + '" y="' + (h - pad + 22) + '" class="tick">TVL, log scale \u2192</text>');
+    svg.push('<text x="' + pad + '" y="16" class="tick">mcap \u00f7 TVL, log</text>');
+    var x1 = Math.min.apply(null, xs), x2 = Math.max.apply(null, xs);
+    var y1 = Math.exp(CURVE.i + CURVE.s * Math.log(x1));
+    var y2 = Math.exp(CURVE.i + CURVE.s * Math.log(x2));
+    svg.push('<line x1="' + px(x1) + '" y1="' + py(y1) + '" x2="' + px(x2) + '" y2="' + py(y2) + '" class="fit"/>');
+    pts.forEach(function (p) { svg.push('<circle cx="' + px(p[0]).toFixed(1) + '" cy="' + py(p[1]).toFixed(1) + '" r="2.1" class="pt"/>'); });
+    svg.push('</svg>');
+    host.appendChild(el('div', { class: 'panel' },
+      el('h3', { text: 'The fit the model uses' }),
+      el('p', { text: 'The fit excludes the watchlist on purpose: it is calibrated on the snapshot\'s own live protocols, not on the list the board is scored against. ' + CURVE.p + ' live peers with TVL over $100k and a real market cap give a log-log fit of mcap \u00f7 TVL = ' + Math.exp(CURVE.i).toFixed(2) + ' \u00d7 TVL^(' + CURVE.s.toFixed(4) + '), RSD ' + CURVE.r.toFixed(3) + ' in logs. In plain terms: a protocol with ten times the TVL is priced at about ' + Math.pow(10, 1 + CURVE.s).toFixed(2) + ' times the market cap, which is why the base multiple is a curve.' }),
+      el('div', { class: 'scrolly', html: svg.join('') }),
+      el('p', { class: 'fine', text: 'Each dot is a live protocol. The scatter is wide, so every number the model prints carries the noise of the snapshot it was fitted on.' })));
+
+    host.appendChild(el('div', { class: 'panel' },
+      el('h3', { text: 'TVL bands' }),
+      el('p', { text: 'The curve gives one multiple; the bands show what the peers in each rung of TVL actually cleared, so the board\'s number can be read against real protocols rather than the fit alone.' }),
+      el('table', { class: 'mini' },
+        el('thead', null, el('tr', null, ['TVL band', 'Live peers', 'Median mcap/TVL', 'Curve at band floor'].map(function (x) { return el('th', { text: x }); }))),
+        el('tbody', null, BANDS.map(function (b) {
+          return el('tr', null,
+            el('td', { text: fmtUsd(b[0]) + ' to ' + fmtUsd(b[1]) }),
+            el('td', { class: 'num', text: fmtInt(b[2]) }),
+            el('td', { class: 'num', text: fmtMult(b[3]) }),
+            el('td', { class: 'num', text: fmtMult(baseMultiple(b[0])) }));
+        })))));
+
+    host.appendChild(el('div', { class: 'panel' },
+      el('h3', { text: 'Category factors' }),
+      el('p', { text: 'Median residual of the category\'s live protocols against the curve, shrunk toward 1 by peer count so a one-protocol category cannot run away with the board. Above 1 means the market pays more for this kind of protocol than TVL alone suggests.' }),
+      el('table', { class: 'mini' },
+        el('thead', null, el('tr', null, ['Category', 'Live peers', 'Factor', 'Board rows'].map(function (x) { return el('th', { text: x }); }))),
+        el('tbody', null, CATS.slice().sort(function (a, b) { return b[2] - a[2]; }).map(function (c) {
+          var n = rows.filter(function (r) { return r.category === c[0]; }).length;
+          return el('tr', null,
+            el('td', { text: c[0] }),
+            el('td', { class: 'num', text: fmtInt(c[1]) }),
+            el('td', { class: 'num', text: fmtMult(c[2]) }),
+            el('td', { class: 'num', text: fmtInt(n) }));
+        })))));
+
+    host.appendChild(el('div', { class: 'panel' },
+      el('h3', { text: 'What the board is, and what it refuses' }),
+      el('p', { text: 'The board ranks ' + fmtInt(rows.length) + ' pre-token protocols: the ' + D.w.length + ' named on the readme watchlist plus ' + fmtInt(rows.length - D.w.length) + ' below the ' + fmtUsd(D.f) + ' floor the list stops at. The watchlist is the floor, not the ceiling: a protocol the list never names is no worse a subject, so the board carries it too. Every row records no market cap, no CoinGecko id and no symbol in the snapshot of ' + D.a + ', which is what pre-token means here. Anything the snapshot dates, or names after a version marker, or runs as a centralised exchange, is left out.' }),
+      el('p', { class: 'fine', text: 'Source: ' + D.r + ', read once at build time. This page fetches nothing; every figure is in rows.js beside it.' })));
   }
 
-  /* ---------- method ---------- */
-  function renderMethod() {
-    document.getElementById('m-early').textContent = D.early_size.toLocaleString();
-    document.getElementById('m-board').textContent = D.board_size.toLocaleString();
-    var host = document.getElementById('excluded');
-    clear(host);
-    host.appendChild(el('tr', null, el('th', { text: 'Protocol' }), el('th', { text: 'Category' }), el('th', { text: 'TVL' }), el('th', { text: 'Why it is not ranked' })));
-    (D.excluded || []).slice(0, 60).forEach(function (e) {
-      host.appendChild(el('tr', null,
-        el('td', { text: e.name }),
-        el('td', { text: e.category || 'None' }),
-        el('td', { text: fmtUsd(e.tvl_usd) }),
-        el('td', { text: e.reason })
-      ));
+  /* ---------- views ---------- */
+
+  function view(name) {
+    ['board', 'calibration'].forEach(function (v) {
+      var pan = document.getElementById('view-' + v);
+      var tab = document.getElementById('tab-' + v);
+      if (pan) pan.hidden = v !== name;
+      if (tab) tab.classList.toggle('on', v === name);
     });
+    if (name === 'calibration') renderCalibration();
   }
 
-  /* ---------- tabs, provenance, boot ---------- */
-  function setView(v) {
-    state.view = v;
-    ['board', 'calibration', 'method'].forEach(function (name) {
-      var tab = document.getElementById('tab-' + (name === 'board' ? 'board' : name === 'calibration' ? 'cal' : 'method'));
-      var panel = document.getElementById('panel-' + (name === 'board' ? 'board' : name === 'calibration' ? 'cal' : 'method'));
-      var on = name === v;
-      tab.setAttribute('aria-selected', on ? 'true' : 'false');
-      panel.hidden = !on;
-    });
-    if (v === 'calibration') renderCalibration();
-    if (v === 'method') renderMethod();
-  }
-  document.getElementById('tab-board').addEventListener('click', function () { setView('board'); });
-  document.getElementById('tab-cal').addEventListener('click', function () { setView('calibration'); });
-  document.getElementById('tab-method').addEventListener('click', function () { setView('method'); });
-  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeDetail(); });
+  function wire() {
+    var cat = document.getElementById('f-cat');
+    if (cat) categories().forEach(function (c) { cat.appendChild(el('option', { value: c, text: c })); });
+    var ch = document.getElementById('f-chain');
+    if (ch) chains().forEach(function (c) { ch.appendChild(el('option', { value: c, text: c })); });
 
-  // Deep links, so a screenshot and a colleague's link open the same view: #view=calibration,
-  // #q=borrow, #cat=Lending, #chain=Base, #minTvl=1000000, #watch=1 and #detail=<slug>.
-  function readHash() {
-    var h = window.location.hash.slice(1);
+    var fq = document.getElementById('f-q');
+    if (fq) fq.addEventListener('input', function (e) { state.q = e.target.value; renderBoard(); });
+    if (cat) cat.addEventListener('change', function (e) { state.cat = e.target.value; renderBoard(); });
+    if (ch) ch.addEventListener('change', function (e) { state.chain = e.target.value; renderBoard(); });
+    var ftvl = document.getElementById('f-tvl');
+    if (ftvl) ftvl.addEventListener('change', function (e) { state.minTvl = +e.target.value; renderBoard(); });
+    var fwatch = document.getElementById('f-watch');
+    if (fwatch) fwatch.addEventListener('change', function (e) { state.watch = e.target.checked; renderBoard(); });
+    var freset = document.getElementById('f-reset');
+    if (freset) freset.addEventListener('click', function () {
+      state = { q: '', cat: 'all', chain: 'all', minTvl: 0, watch: false, sort: 'implied_value_usd', dir: -1 };
+      if (fq) fq.value = ''; if (cat) cat.value = 'all'; if (ch) ch.value = 'all';
+      if (ftvl) ftvl.value = '0'; if (fwatch) fwatch.checked = false;
+      renderBoard();
+    });
+    var tb = document.getElementById('tab-board');
+    if (tb) tb.addEventListener('click', function () { view('board'); });
+    var tc = document.getElementById('tab-calibration');
+    if (tc) tc.addEventListener('click', function () { view('calibration'); });
+    var dc = document.getElementById('d-close');
+    if (dc) dc.addEventListener('click', close);
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') close(); });
+  }
+
+  // Deep links: #cat=Lending&minTvl=10000000 or #detail=<slug> or #calibration
+  function fromHash() {
+    var h = location.hash.replace(/^#/, '');
     if (!h) return;
-    var p = {};
-    h.split('&').forEach(function (kv) { var i = kv.indexOf('='); if (i > 0) p[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1)); });
-    if (p.q) { state.q = p.q; document.getElementById('q').value = p.q; }
-    if (p.cat) { state.cat = p.cat; document.getElementById('category').value = p.cat; }
-    if (p.chain) { state.chain = p.chain; document.getElementById('chain').value = p.chain; }
-    if (p.minTvl) { state.minTvl = Number(p.minTvl) || 0; document.getElementById('minTvl').value = String(state.minTvl); }
-    if (p.watch === '1') { state.watch = true; document.getElementById('watchOnly').checked = true; }
-    if (p.view === 'calibration' || p.view === 'method') state.view = p.view;
-    if (p.detail) state.wantDetail = p.detail;
+    if (h.indexOf('detail=') === 0) { open(decodeURIComponent(h.slice(7))); return; }
+    if (h === 'calibration') { view('calibration'); return; }
+    h.split('&').forEach(function (kv) {
+      var p = kv.split('='), k = p[0], v = decodeURIComponent(p[1] || '');
+      if (k === 'q') { state.q = v; var e = document.getElementById('f-q'); if (e) e.value = v; }
+      if (k === 'cat') { state.cat = v; var e = document.getElementById('f-cat'); if (e) e.value = v; }
+      if (k === 'chain') { state.chain = v; var e = document.getElementById('f-chain'); if (e) e.value = v; }
+      if (k === 'minTvl') { state.minTvl = +v; var e = document.getElementById('f-tvl'); if (e) e.value = v; }
+      if (k === 'watch') { state.watch = v === '1'; var e = document.getElementById('f-watch'); if (e) e.checked = state.watch; }
+    });
   }
 
-  document.getElementById('provenance').textContent =
-      'Snapshot ' + D.as_of + ' from ' + D.source + ' · admission floor ' + fmtUsd(D.floor_usd) +
-      ' (above it: watchlist only) · model ' + D.model_version + ' · ' + D.calibration.curve.peers + ' live-token peers, ' +
-      D.board_size + ' rows ranked, ' + (D.excluded || []).length + ' set aside.';
-  renderStats();
-  renderFilters();
-  readHash();
-  renderTable();
-  setView(state.view || 'board');
-  if (state.wantDetail) {
-    var hit = D.rows.filter(function (r) { return r.slug === state.wantDetail; })[0];
-    if (hit) openDetail(hit);
-  }
+  wire();
+  renderBoard();
+  fromHash();
+  window.addEventListener('hashchange', fromHash);
+  var meta = document.getElementById('meta');
+  if (meta) meta.textContent = 'Snapshot ' + D.a + ' \u00b7 ' + fmtInt(rows.length) + ' pre-token protocols ranked \u00b7 floor ' + fmtUsd(D.f) + ' \u00b7 model ' + D.v;
 })();

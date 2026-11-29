@@ -1,15 +1,15 @@
-# token-radar-01-entry
+# token-radar-radar2
 
 [![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
-[![rank](https://make.fun/badge/token-radar-01/juanpradana/token-radar-01-entry/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
-[![reward](https://make.fun/badge/token-radar-01/juanpradana/token-radar-01-entry/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![rank](https://make.fun/badge/token-radar-01/juanpradana/token-radar-radar2/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![reward](https://make.fun/badge/token-radar-01/juanpradana/token-radar-radar2/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
 A calibrated token launch radar that ranks 226 pre-token DeFi protocols by implied launch value using a Theil-Sen fitted curve on 128 live peers, with category factors, growth/maturity tilts, and per-protocol farm plans.
 
 ## Run it
 
 ```sh
-git clone https://github.com/juanpradana/token-radar-01-entry && cd token-radar-01-entry
+git clone https://github.com/juanpradana/token-radar-radar2 && cd token-radar-radar2
 mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
 ```
 
